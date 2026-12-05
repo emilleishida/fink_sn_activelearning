@@ -19,8 +19,9 @@ import random
 
 from light_curve.light_curve_py import RainbowFit
 from actsnfink.classifier_sigmoid import average_intraday_data
+from actsnfink.is_rising_utils import is_rising
 
-__all__ = ['extract_history', 'extract_field', 
+__all__ = ['extract_history', 'extract_field',
            'filter_data_rainbow', 'fit_rainbow']
 
 columns_to_keep = ['MJD', 'FLT', 'FLUXCAL', 'FLUXCALERR']
@@ -36,7 +37,7 @@ def extract_history(history_list: list, field: str) -> list:
     field: str
         The field name for which you want to extract the data. It must be
         a key of elements of history_list
-    
+
     Returns
     ----------
     measurement: list
@@ -54,7 +55,7 @@ def extract_history(history_list: list, field: str) -> list:
 
 def extract_field(alert: dict, category: str, field: str) -> np.array:
     """ Concatenate current and historical observation data for a given field.
-    
+
     Parameters
     ----------
     alert: dict
@@ -63,7 +64,7 @@ def extract_field(alert: dict, category: str, field: str) -> np.array:
         prvDiaSources or prvDiaForcedSources
     field: str
         Name of the field to extract.
-    
+
     Returns
     ----------
     data: np.array
@@ -114,29 +115,30 @@ def filter_data_rainbow(mjd, flt, flux, fluxerr=False,
     lc_binned: pd.DataFrame (optional)
         Binned light curve, only returned if return_binned_lc is True.
     """
-    
-    
+
+
     is_sorted = lambda a: np.all(a[:-1] <= a[1:])
 
     # stored binned lc
     lc_binned = []
-    
+
     if is_sorted(mjd):
 
         # flags if filter survived selection cuts
         filter_flags = dict([[item, False] for item in list_filters])
 
         if mjd.shape[0] >= min_data_points:
-    
+            rising_results = []
+
             for i in list_filters:
                 filter_flag = flt == i
 
-                if sum(filter_flag) > 0:            
+                if sum(filter_flag) > 0:
                     # mask negative flux below low bound
                     flux_flag = flux >= low_bound
-            
+
                     final_flag = np.logical_and(filter_flag, flux_flag)
-    
+
                     # select filter
                     flux_filter = flux[final_flag]
 
@@ -145,12 +147,16 @@ def filter_data_rainbow(mjd, flt, flux, fluxerr=False,
                     lc['MJD'] = mjd[final_flag]
 
                     # decide if errors will be taken into account
-                    unc = np.bool(fluxerr).all()
+                    # ## changed
+                    unc = np.all(fluxerr)
                     if unc:
                         lc['FLUXCALERR'] = fluxerr[final_flag]
-                
-                    # check if it is rising --- THIS SHOULD BE REPLACE BY SOMETHING BETTER
+
                     avg_data = average_intraday_data(lc, unc=unc)
+                    # check if it is rising --- THIS SHOULD BE REPLACE BY SOMETHING BETTER
+                    is_filter_rising = is_rising(avg_data['FLUXCAL'].values, avg_data['FLUXCALERR'].values,
+                                                 avg_data["MJD"].values, i)
+                    rising_results.append(is_filter_rising)
                     if len(avg_data) > 0:
                         filter_flags[i] = is_sorted(avg_data['FLUXCAL'].values)
                         if return_binned_lc:
@@ -159,11 +165,11 @@ def filter_data_rainbow(mjd, flt, flux, fluxerr=False,
                     else:
                         filter_flags[i] = False
                 else:
-                        filter_flags[i] = False
+                    filter_flags[i] = False
         else:
             for i in list_filters:
                 filter_flags[i] = False
-            
+
     else:
         raise ValueError('MJD is not sorted!')
 
@@ -172,15 +178,15 @@ def filter_data_rainbow(mjd, flt, flux, fluxerr=False,
             lc_out = pd.concat(lc_binned, ignore_index=True)
         else:
             lc_out = None
-            
-        return filter_flags, lc_out
+
+        return filter_flags, lc_out, rising_results
     else:
-        return filter_flags
+        return filter_flags, rising_results
 
 
-def fit_rainbow(mjd, flt, flux, fluxerr, 
+def fit_rainbow(mjd, flt, flux, fluxerr,
                 band_wave_aa={"g": 4770.0, "r": 6231.0, "i": 7625.0},
-                with_baseline=False, 
+                with_baseline=False,
                 min_data_points=7,
                 list_filters=['g','r'],
                 nrising_filters=2,
@@ -192,10 +198,10 @@ def fit_rainbow(mjd, flt, flux, fluxerr,
     ----------
     lc: pd.DataFrame
         Pandas DataFrame with at least ['MJD', 'FLT', 'FLUXCAL', 'FLUXCALERR']
-        as columns.        
+        as columns.
     band_wave_aa: dict (optional)
-        Dictionary with effective wavelength for each filter. 
-        Default is for ZTF: {"g": 4770.0, "r": 6231.0, "i": 7625.0} 
+        Dictionary with effective wavelength for each filter.
+        Default is for ZTF: {"g": 4770.0, "r": 6231.0, "i": 7625.0}
     with_baseline: bool (optional)
         Baseline to be considered. Default is False (baseline 0).
     nrising_filters: int (optional)
@@ -214,23 +220,25 @@ def fit_rainbow(mjd, flt, flux, fluxerr,
     npoints: int
         number of points used to fit
     """
-
+    defult_features = [0 for i in range(8)]
     indx = np.argsort(mjd)
     if use_binned_lc:
-        filter_flag, lc_binned =  filter_data_rainbow(mjd[indx], flt[indx], 
-                                                      flux[indx], 
+        filter_flag, lc_binned, rising_results = filter_data_rainbow(mjd[indx], flt[indx],
+                                                      flux[indx],
                                                       fluxerr=fluxerr[indx],
                                                       min_data_points=min_data_points,
                                                       list_filters=list_filters,
                                                       low_bound=low_bound,
                                                       return_binned_lc=use_binned_lc)
     else:
-        filter_flag =  filter_data_rainbow(mjd[indx], flt[indx], 
-                                                      flux[indx], 
+        filter_flag, rising_results =  filter_data_rainbow(mjd[indx], flt[indx],
+                                                      flux[indx],
                                                       fluxerr=fluxerr[indx],
                                                       min_data_points=min_data_points,
                                                       list_filters=list_filters,
                                                       low_bound=low_bound)
+    if sum(rising_results) < 2:
+        return defult_features
 
     # check if required number of filters survived
     if sum(filter_flag.values()) >= nrising_filters:
@@ -244,7 +252,7 @@ def fit_rainbow(mjd, flt, flux, fluxerr,
 
             # generate small differences in MJD which should be unique
             if np.unique(lc_norm['mjd']).shape[0] < lc_norm.shape[0]:
-              
+
                 mjd_diff = []
                 lc_binned_sorted = deepcopy(lc_norm.sort_values(by='mjd'))
                 for i in range(lc_binned_sorted.shape[0] - 1):
@@ -268,25 +276,25 @@ def fit_rainbow(mjd, flt, flux, fluxerr,
                 fluxerr_norm = lc_sorted['fluxerr']
                 mjd = lc_sorted['mjd']
                 flt = lc_sorted['band']
-                
-        else:        
+
+        else:
             # normalize light curve
             lc_max = max(flux)
             flux_norm = flux/lc_max
             fluxerr_norm = fluxerr/lc_max
-        
+
         # extract features
         feature = RainbowFit.from_angstrom(band_wave_aa, with_baseline=with_baseline,
                                            bolometric='sigmoid', temperature='sigmoid')
         try:
-            values = feature(mjd, flux_norm, 
+            values = feature(mjd, flux_norm,
                              sigma=fluxerr_norm, band=flt)
             res = list(values) + [lc_max]
-            
+
         except RuntimeError:
-            res = [0 for i in range(8)]
+            res = defult_features
 
         return res
-    
+
     else:
-        return [0 for i in range(8)]
+        return defult_features
